@@ -87,3 +87,12 @@ For a 224,640-byte payload, use `io_bytes=225280` and offsets spaced by 262144
 to keep each operation within a 1 MiB chunk. Never apply this mapping to an
 existing packed file. The completion still waits for the existing 3FS replica
 protocol; this option does not change storage-server durability settings.
+
+## Native record formats
+
+The installed C++17 header `hf3fs_batch.h` exposes the same drain and staging
+logic to native Python extensions. Construct `hf3fs::python_batch::Batch` with
+`existing_only=true` to require an existing file of the specified size and to
+open readers read-only. Pass offsets, exact I/O lengths and native encode/decode
+callbacks to `transfer`. The decode callback runs only on a complete read. The
+caller owns format validation and the CPU buffers until the call returns.
