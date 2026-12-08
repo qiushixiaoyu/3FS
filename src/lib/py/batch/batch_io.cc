@@ -17,6 +17,8 @@ PYBIND11_MODULE(hf3fs_py_batch, m) {
            py::arg("path"), py::arg("size"), py::arg("page_size"), py::arg("entries"),
            py::arg("read"), py::arg("payload_size") = 0, py::arg("existing_only") = false)
       .def("io", &Batch::io, py::arg("offsets"), py::arg("buffers"))
+      .def("read_pairs", &Batch::read_pairs, py::arg("offsets"), py::arg("first"), py::arg("second"),
+           py::arg("stride"), "Read two fields per slot and return the length of the completed prefix in slots.")
       .def("flush", &Batch::flush)
       .def("close", &Batch::close);
 }

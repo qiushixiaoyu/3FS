@@ -139,6 +139,59 @@ class Batch {
     return results;
   }
 
+  // Each disk slot contains two fixed-size fields followed by optional padding.
+  // Return the number of slots before the first incomplete extent. Later complete
+  // extents in the same batch may already have populated their destinations.
+  size_t read_pairs(const std::vector<size_t> &offsets, Buffers &first, Buffers &second, size_t stride) {
+    require(read_mode, "read_pairs requires a read ring");
+    require(stride && stride % 4096 == 0 && stride <= bs && bs % 4096 == 0, "invalid paired read geometry");
+    require(offsets.size() == first.views.size() && offsets.size() == second.views.size(),
+            "mismatched paired read destinations");
+    if (offsets.empty()) return 0;
+
+    auto bytes = [](const py::buffer_info &view) { return size_t(view.size) * size_t(view.itemsize); };
+    const size_t first_bytes = bytes(first.views.front());
+    const size_t second_bytes = bytes(second.views.front());
+    require(first_bytes <= stride && second_bytes <= stride - first_bytes, "paired fields exceed slot size");
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      require(!first.views[i].readonly && !second.views[i].readonly &&
+                  bytes(first.views[i]) == first_bytes && bytes(second.views[i]) == second_bytes,
+              "invalid paired read destination");
+      require(offsets[i] % 4096 == 0 && offsets[i] <= file_size && stride <= file_size - offsets[i],
+              "paired read offset unaligned or outside file");
+    }
+
+    const size_t slots_per_entry = bs / stride;
+    size_t next = 0;
+    while (next < offsets.size()) {
+      std::vector<size_t> starts, positions, lengths;
+      while (next < offsets.size() && starts.size() < size_t(depth)) {
+        const size_t start = next++;
+        while (next < offsets.size() && next - start < slots_per_entry &&
+               offsets[next] == offsets[next - 1] + stride) {
+          ++next;
+        }
+        starts.push_back(start);
+        positions.push_back(offsets[start]);
+        lengths.push_back((next - start) * stride);
+      }
+      auto scatter = [&](size_t entry, const uint8_t *src) -> int64_t {
+        const size_t begin = starts[entry];
+        const size_t end = begin + lengths[entry] / stride;
+        for (size_t slot = begin; slot < end; ++slot, src += stride) {
+          std::memcpy(first.views[slot].ptr, src, first_bytes);
+          std::memcpy(second.views[slot].ptr, src + first_bytes, second_bytes);
+        }
+        return lengths[entry];
+      };
+      auto results = transfer(positions, lengths, [](size_t, uint8_t *) {}, scatter);
+      for (size_t entry = 0; entry < results.size(); ++entry) {
+        if (results[entry] != int64_t(lengths[entry])) return starts[entry];
+      }
+    }
+    return offsets.size();
+  }
+
   // Callbacks run with the GIL released. Decode only complete reads and keep each
   // entry's completion tied to its offset even if the CQEs arrive out of order.
   template <typename Encode, typename Decode>

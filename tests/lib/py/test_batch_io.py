@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import hf3fs_py_batch_test as native
 
@@ -156,6 +157,74 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             native.Batch(self.path, 8192, 64, 8, True)
         self.assertEqual(Path(self.path).stat().st_size, 4096)
+
+
+class PairedReadTests(unittest.TestCase):
+    stride = 4096
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "pairs.bin"
+        self.first = [bytes([slot + 1]) * 17 for slot in range(7)]
+        self.second = [bytes([slot + 11]) * 9 for slot in range(7)]
+        self.path.write_bytes(b"".join(
+            (first + second).ljust(self.stride, b"\xff")
+            for first, second in zip(self.first, self.second)
+        ))
+        # A ring entry holds two adjacent slots; a batch holds two entries.
+        self.reader = native.Batch(str(self.path), self.path.stat().st_size, 2 * self.stride, 2, True, 0, True)
+        self.addCleanup(self.reader.close)
+
+    def read_slots(self, slots):
+        first = [bytearray(len(self.first[0])) for _ in slots]
+        second = [bytearray(len(self.second[0])) for _ in slots]
+        count = self.reader.read_pairs(
+            [slot * self.stride for slot in slots], native.Buffers(first), native.Buffers(second), self.stride
+        )
+        return count, first, second
+
+    def test_scatter_consecutive_and_sparse_slots_across_batches(self):
+        slots = [5, 6, 2, 0, 1, 4]
+        with patch.dict(os.environ, TEST_WAIT_PARTIAL="1"):
+            count, first, second = self.read_slots(slots)
+        self.assertEqual(count, len(slots))
+        self.assertEqual(first, [self.first[slot] for slot in slots])
+        self.assertEqual(second, [self.second[slot] for slot in slots])
+        self.assertEqual(self.read_slots([]), (0, [], []))
+
+    def test_incomplete_extent_returns_prefix_and_can_retry(self):
+        slots = [0, 1, 2, 3, 6]
+        with patch.dict(os.environ, TEST_CQE_ERROR="2"):
+            count, first, second = self.read_slots(slots)
+        self.assertEqual(count, 2)
+        self.assertEqual(first[:2], self.first[:2])
+        self.assertEqual(second[:2], self.second[:2])
+        self.assertEqual(first[2:], [bytes(17)] * 3)
+        self.assertEqual(second[2:], [bytes(9)] * 3)
+        # One complete slot's worth of bytes is still a short two-slot extent.
+        with patch.dict(os.environ, TEST_CQE_SHORT=str(self.stride)):
+            count, first, second = self.read_slots(slots)
+        self.assertEqual(count, 0)
+        self.assertEqual(first, [bytes(17)] * len(slots))
+        self.assertEqual(second, [bytes(9)] * len(slots))
+        self.assertEqual(self.read_slots(slots)[0], len(slots))
+
+    def test_validate_paired_destinations_before_first_read(self):
+        first = [bytearray(17), bytearray(17)]
+        second = [bytearray(9), bytearray(9)]
+        for offsets, fields, stride in (
+            ([0, 1], second, self.stride),
+            ([0, self.path.stat().st_size], second, self.stride),
+            ([0, self.stride], second, self.stride - 1),
+            ([0, self.stride], second[:1], self.stride),
+            ([0, self.stride], [second[0], bytes(9)], self.stride),
+            ([0, self.stride], [second[0], bytearray(10)], self.stride),
+        ):
+            with self.subTest(offsets=offsets, stride=stride), self.assertRaises(RuntimeError):
+                self.reader.read_pairs(offsets, native.Buffers(first), native.Buffers(fields), stride)
+        self.assertEqual(first, [bytes(17)] * 2)
+        self.assertEqual(second, [bytes(9)] * 2)
 
 
 if __name__ == "__main__":
